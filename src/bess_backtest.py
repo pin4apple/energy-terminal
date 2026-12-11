@@ -47,7 +47,6 @@ def build_features(df: pd.DataFrame) -> pd.DataFrame:
         d.groupby("hour_local")["log_price"]
         .transform(lambda s: s.shift(1).rolling(14, min_periods=7).mean())
     )
-    # Terminal SoC değerlemesi için sızıntısız 14 günlük medyan fiyat (24s gecikmeli)
     d["roll14_med_price"] = d["pool_price"].shift(24).rolling(24 * 14, min_periods=48).median()
     d["load_lag24"] = d["actual_load_mw"].shift(24)
 
@@ -78,6 +77,7 @@ def solve_daily_bess_lp(
     soc_init: float,
     bess_cfg: dict,
     terminal_ref_price: float,
+    max_daily_cycles: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Tek günlük (T=23/24/25 saat) optimal batarya şarj/deşarj LP çözücüsü.
@@ -96,31 +96,34 @@ def solve_daily_bess_lp(
     eta_d = np.sqrt(eta_rt)
     e_min = float(bess_cfg["min_soc"]) * e_cap
     e_max = float(bess_cfg["max_soc"]) * e_cap
+    usable_mwh = max(e_max - e_min, 1e-6)
     rate_dos = float(bess_cfg["rate_dos_cad_per_mwh"])
     or_pct = float(bess_cfg["or_charge_pct"])
     deg = float(bess_cfg["degradation_cad_per_mwh"])
 
-    # Amaç fonksiyonu (minimize: maliyet - gelir - gün sonu kalan enerji değeri)
     c_obj = np.zeros(3 * T, dtype=float)
-    # Şarj maliyeti: p_hat*(1 + OR) + Rate_DOS
     c_obj[:T] = p_hat * (1.0 + or_pct) + rate_dos
-    # Deşarj net geliri: -(p_hat - degradation)
     c_obj[T : 2 * T] = -(p_hat - deg)
-    # Gün sonu E_T için muhafazakar devir değeri (gece yarısı zorla 0$'a boşaltmayı önler)
     v_term = max(0.0, (float(terminal_ref_price) - deg) * eta_d)
     c_obj[3 * T - 1] = -v_term
 
-    # Eşitlik kısıtları (Enerji dengesi): E_{t+1} - E_t - eta_c*c_t + (1/eta_d)*d_t = 0
     A_eq = np.zeros((T, 3 * T), dtype=float)
     b_eq = np.zeros(T, dtype=float)
     for t in range(T):
-        A_eq[t, t] = -eta_c                 # c_t
-        A_eq[t, T + t] = 1.0 / eta_d        # d_t
-        A_eq[t, 2 * T + t] = 1.0            # E_{t+1}
+        A_eq[t, t] = -eta_c
+        A_eq[t, T + t] = 1.0 / eta_d
+        A_eq[t, 2 * T + t] = 1.0
         if t == 0:
             b_eq[t] = soc_init
         else:
-            A_eq[t, 2 * T + t - 1] = -1.0   # -E_t
+            A_eq[t, 2 * T + t - 1] = -1.0
+
+    A_ub = None
+    b_ub = None
+    if max_daily_cycles is not None and max_daily_cycles > 0:
+        A_ub = np.zeros((1, 3 * T), dtype=float)
+        A_ub[0, T : 2 * T] = 1.0
+        b_ub = np.array([float(max_daily_cycles) * usable_mwh], dtype=float)
 
     bounds = (
         [(0.0, p_max)] * T
@@ -128,9 +131,8 @@ def solve_daily_bess_lp(
         + [(e_min, e_max)] * T
     )
 
-    res = linprog(c_obj, A_eq=A_eq, b_eq=b_eq, bounds=bounds, method="highs")
+    res = linprog(c_obj, A_ub=A_ub, b_ub=b_ub, A_eq=A_eq, b_eq=b_eq, bounds=bounds, method="highs")
     if not res.success:
-        # Çözücü hatası olursa güvenli bekleme (sıfır işlem)
         return np.zeros(T), np.zeros(T), np.full(T, soc_init)
 
     x = res.x
@@ -142,13 +144,14 @@ def run_strategy_backtest(
     signal_col: str,
     bess_cfg: dict,
     tz: str,
+    max_daily_cycles: float | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
     Tüm OOS boyunca gün gün rolling-horizon LP çalıştırır,
     gerçekleşen pool_price üzerinden nakit P&L hesaplar.
     """
     e_cap = float(bess_cfg["energy_mwh"])
-    soc = 0.50 * e_cap  # Başlangıç: %50 dolu
+    soc = 0.50 * e_cap
     rate_dos = float(bess_cfg["rate_dos_cad_per_mwh"])
     or_pct = float(bess_cfg["or_charge_pct"])
     deg = float(bess_cfg["degradation_cad_per_mwh"])
@@ -168,12 +171,12 @@ def run_strategy_backtest(
         actual = g["pool_price"].to_numpy(dtype=float)
         ref_p = float(g["roll14_med_price"].iloc[0])
 
-        c_mwh, d_mwh, soc_path = solve_daily_bess_lp(fcst, soc, bess_cfg, ref_p)
+        c_mwh, d_mwh, soc_path = solve_daily_bess_lp(
+            fcst, soc, bess_cfg, ref_p, max_daily_cycles=max_daily_cycles
+        )
 
-        # Eşzamanlı şarj/deşarj güvenlik kontrolü
         simul_viol = int(np.sum((c_mwh > 1e-4) & (d_mwh > 1e-4)))
 
-        # Gerçekleşen AESO Pool Price ile nakit yerleşim (CAD)
         charge_cost = c_mwh * (actual * (1.0 + or_pct) + rate_dos)
         discharge_rev = d_mwh * actual
         deg_cost = d_mwh * deg
@@ -243,11 +246,10 @@ def summarize_results(
         ann_cycles = float(g["cycles"].sum() / years)
         viol = int(g["simul_violations"].sum())
 
-        # Baseline'a göre eşli t-testi (istatistiksel anlamlılık)
         if strat not in (baseline_name, oracle_name):
             s_daily = g.set_index("local_date")["net_pnl_cad"]
             diff = (s_daily - base_daily).dropna()
-            t_stat, p_val = stats.ttest_1samp(diff, 0.0)
+            _, p_val = stats.ttest_1samp(diff, 0.0)
             p_str = f"{p_val:.4f}"
         else:
             p_str = "-"
@@ -307,7 +309,6 @@ def main() -> None:
     train = clean[clean["timestamp_utc"] < TRAIN_END_UTC].copy()
     test = clean[clean["timestamp_utc"] >= TRAIN_END_UTC].copy()
 
-    # Sızıntısız walk-forward fiyat eğrisi tahminleri
     for name, cols in model_sets.items():
         m = fit_ridge(train[cols].to_numpy(), train["log_price"].to_numpy(), alpha=100.0)
         test[name] = np.maximum(np.expm1(pred_ridge(test[cols].to_numpy(), m)), 0.0)
@@ -343,7 +344,6 @@ def main() -> None:
     )
     print(summary.to_string(index=False))
 
-    # Maliyet Hassasiyet Taraması (Sadece Baseline vs En İyi 2 Hava Stratejisi vs Oracle)
     print("\n" + "=" * 90)
     print("MALİYET HASSASİYET TARAMASI (DEGRADASYON $/MWh DEĞİŞTİKÇE NET P&L & FARK)")
     print("=" * 90)
