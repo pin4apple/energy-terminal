@@ -1,0 +1,36 @@
+market:
+  name: "AESO_Alberta"
+  timezone: "America/Edmonton"
+  currency: "CAD"
+  start_date: "2024-01-01"
+  end_date: "2026-12-01"
+
+weather_sites:
+  # Güney Alberta ana rüzgar üretim koridoru (eşit ağırlıklı başlangıç)
+  - name: "pincher_creek"
+    lat: 49.486
+    lon: -113.949
+    weight: 0.45
+  - name: "medicine_hat"
+    lat: 50.042
+    lon: -110.677
+    weight: 0.30
+  - name: "brooks"
+    lat: 50.564
+    lon: -111.898
+    weight: 0.25
+
+weather_models:
+  - "ecmwf_ifs025"
+  - "gfs_seamless"
+  - "gem_seamless"
+
+bess:
+  power_mw: 10.0             # Fiyat bozmayan (price-taker) ölçek
+  energy_mwh: 20.0           # 2 saatlik depolama süresi
+  round_trip_efficiency: 0.86
+  min_soc: 0.10              # Batarya ömrü için %10 alt sınır
+  max_soc: 0.95              # %95 üst sınır
+  rate_dos_cad_per_mwh: 7.80 # Alberta geri çağrılabilir şarj tarifesi orta değeri
+  or_charge_pct: 0.0687      # İşletme rezervi kesintisi (%6,87)
+  degradation_cad_per_mwh: 15.0
